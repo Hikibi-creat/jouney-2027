@@ -17,11 +17,12 @@
 <body>
 <div id="splash" aria-hidden="true">
   <div class="sp-inner">
-    <svg class="sp-road" viewBox="0 0 200 120"><path d="M20 100 C 90 100, 120 86, 100 62 S 110 22, 180 20"/><circle class="sp-dot" cx="180" cy="20" r="3.2"/></svg>
-    <div class="sp-title">JOURNEY</div>
-    <div class="sp-year">2027</div>
+    <div class="hmark"><span class="hl">H</span><span class="hl hsheen" aria-hidden="true">H</span></div>
+    <div class="sp-rule"></div>
+    <div class="sp-title">JOURNEY <b>2027</b></div>
     <div class="sp-motto" id="spMotto"></div>
   </div>
+  <div class="sp-flash"></div>
 </div>
 <div id="app">
   <header id="top"></header>
@@ -30,7 +31,7 @@
     <button data-act="tab" data-tab="home" aria-label="ホーム"><svg class="ti" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path class="fl" d="M14.6 9.4l-1.7 3.5-3.5 1.7 1.7-3.5z"/></svg><span>Home</span></button>
     <button data-act="tab" data-tab="tasks" aria-label="タスク"><svg class="ti" viewBox="0 0 24 24"><path d="M4.5 7.2l1.6 1.6 2.8-3"/><path d="M11.5 7h8"/><path d="M4.5 15.2l1.6 1.6 2.8-3"/><path d="M11.5 15h8"/></svg><span>Tasks</span></button>
     <button data-act="tab" data-tab="bosses" aria-label="マイルストーン"><svg class="ti" viewBox="0 0 24 24"><path d="M6 20.5V4"/><path class="fl" d="M6 4.5h10.5l-2.2 3.6 2.2 3.6H6"/></svg><span>Milestones</span></button>
-    <button data-act="tab" data-tab="records" aria-label="記録"><svg class="ti" viewBox="0 0 24 24"><path d="M4 19.5h16"/><path d="M5 15.5l4.2-4.4 3.3 2.8L19 7"/><path d="M15.5 7H19v3.5"/></svg><span>Records</span></button>
+    <button data-act="tab" data-tab="records" aria-label="積み上げ"><svg class="ti" viewBox="0 0 24 24"><path d="M4 19.5h16"/><path d="M5 15.5l4.2-4.4 3.3 2.8L19 7"/><path d="M15.5 7H19v3.5"/></svg><span>Progress</span></button>
     <button data-act="tab" data-tab="settings" aria-label="設定"><svg class="ti" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.6"/><path d="M12 3.5v2.2M12 18.3v2.2M3.5 12h2.2M18.3 12h2.2M6 6l1.6 1.6M16.4 16.4L18 18M6 18l1.6-1.6M16.4 7.6L18 6"/></svg><span>Settings</span></button>
   </nav>
 </div>

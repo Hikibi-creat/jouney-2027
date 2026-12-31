@@ -41,20 +41,20 @@ function realToday() {
   if (q && /^\d{4}-\d{2}-\d{2}$/.test(q)) return dnFrom(q);
   const n = new Date(); return dnOf(n.getFullYear(), n.getMonth() + 1, n.getDate());
 }
-const nowHour = () => (QS.get('hour') ? Number(QS.get('hour')) : new Date().getHours());
 let TODAY = realToday();
 const CUR = () => clamp(TODAY, DN0, DNEND);   // 計算に使う「今日」（年の範囲に収める）
 
 /* ---------- 状態 ---------- */
 let S = null;
-const UI = { tab: 'home', seg: 'day', view: null, rec: 'chart', month: null, metric: null, genre: 'all' };
+const UI = { tab: 'home', seg: 'day', view: null, rec: 'overview', month: null, metric: null, genre: 'all' };
 const inGenre = x => UI.genre === 'all' || x.genre === UI.genre;
 /* ジャンル切り替え（すべて／①勉強・仕事／②容姿／③趣味・充実）。count(genreId|'all') で件数を出す */
 function genreTabs(count) {
   const items = [['all', 'すべて', 'var(--ink-2)'], ...S.genres.map(g => [g.id, g.name, GENRE_VAR[g.id]])];
   return `<div class="gtabs">${items.map(([id, name, c]) => `<button class="${UI.genre === id ? 'on' : ''}" style="--gc:${c}" data-act="genre" data-g="${id}"><b>${count(id)}</b>${esc(name)}</button>`).join('')}</div>`;
 }
-const pageHead = (t, d) => `<div class="phead"><div class="pt">${esc(t)}</div><div class="pd">${esc(d)}</div></div>`;
+const PAGE_EN = { 'タスク': 'TASKS', 'マイルストーン': 'MILESTONES', '積み上げ': 'PROGRESS', '設定': 'SETTINGS' };
+const pageHead = (t, d) => `<div class="phead"><div class="pe">${PAGE_EN[t] || ''}</div><div class="pt">${esc(t)}</div><div class="pd">${esc(d)}</div></div>`;
 const genreHead = (g, extra = '') => `<div class="ghead" style="--gc:${GENRE_VAR[g.id]}">${esc(g.num + ' ' + g.name)}${extra ? ` <small>${extra}</small>` : ''}</div>`;
 
 function blankState() {
@@ -89,6 +89,7 @@ function normalize(d) {
     s._mv = 2;
   }
   if (s.motto === undefined || s.motto === '全部取りに行け') s.motto = 'Prends tout.';
+  if (s.creed === undefined) s.creed = '目的は成長。マイルストーンを目指してタスクをこなすことは手段';
   return s;
 }
 function loadLocal() { try { const r = localStorage.getItem(STORE_KEY); return r ? JSON.parse(r) : null; } catch (e) { return null; } }
@@ -241,96 +242,35 @@ function xpTotal(gid = 'all') {
   const defs = S.defeats.filter(d => gid === 'all' || (goalById(d.goal) || {}).genre === gid);
   return xp + defs.length * BOSS_XP;
 }
-function level(xp) {
-  const lv = Math.floor(Math.sqrt(xp / 50)) + 1;
-  const a = 50 * (lv - 1) ** 2, b = 50 * lv ** 2;
+/* 1年のタスクを全部こなし、マイルストーンを全部ACHIEVEDしたときの経験値（＝Lv.100） */
+let _mx = {};
+function maxXP(gid = 'all') {
+  if (_mx[gid] !== undefined) return _mx[gid];
+  let xp = 0;
+  for (const t of tasksIn(gid)) {
+    const per = (PERIOD[t.period] || PERIOD.day).xp;
+    for (const [s, e] of periodsOf(t)) if (t.period === 'once' || activeDays(t, s, e) > 0) xp += (t.period === 'once' ? 1 : t.target) * per;
+  }
+  return (_mx[gid] = xp + goalsIn(gid).length * BOSS_XP);
+}
+/* レベル：全部こなすとちょうどLv.100。上がるほど次のレベルまでの経験値が増える */
+function level(xp, gid = 'all') {
+  const K = Math.max(1, maxXP(gid)) / 99 / 99;
+  const lv = Math.min(100, Math.floor(Math.sqrt(xp / K) + 1e-9) + 1);
+  if (lv >= 100) return { lv: 100, frac: 1, toNext: 0 };
+  const a = K * (lv - 1) ** 2, b = K * lv ** 2;
   return { lv, frac: (xp - a) / (b - a), toNext: b - xp };
 }
 // チェックしたときの通知：XPの数字ではなく、レベルの進み具合（%）で出す
 function lvToast(lv0, head, gid) {
-  const L = level(xpTotal(gid)), name = genre(gid).name;
+  const L = level(xpTotal(gid), gid), name = genre(gid).name;
   toast(L.lv > lv0 ? `🎉 ${name} レベルアップ！ Lv.${L.lv}` : `${head}・${name} Lv.${L.lv + 1}まで ${pct(L.frac)}%`);
 }
 function weekStartOf(dn) { const wd = parts(dn).wd; return dn - ((wd + 6) % 7); }
 
 /* ---------- 警告（ネガティブ要素：ペナルティA＝赤くなって警告） ---------- */
-function alerts(gid = 'all') {
-  const TS = tasksIn(gid), GS = goalsIn(gid);
-  const out = [];
-  if (TODAY < DN0) {
-    out.push({ lv: 'info', icon: '🧭', lab: 'もうすぐ出発', text: `2027年1月1日に旅が始まります（あと${DN0 - TODAY}日）。今はタスクやマイルストーンの確認・編集ができます。` });
-    return out;
-  }
-  const cur = CUR();
-  const o = rateOf(TS, cur);
-  const elapsed = cur - DN0 + 1;
-  const perDay = o.ideal / elapsed;
-  const gap = o.ideal - o.progress;
-  if (perDay > 0 && gap > perDay * 0.5) {
-    out.push({ lv: 'critical', icon: '⛔', lab: '遅れ', text: `理想ペースより約${(gap / perDay).toFixed(1)}日分遅れています（達成${pct(o.progress, 1)}% / 理想${pct(o.ideal, 1)}%）` });
-  } else if (perDay > 0) {
-    const ahead = -gap / perDay;
-    out.push({ lv: 'good', icon: '✅', lab: '順調', text: ahead >= 0.5 ? `理想ペースより約${ahead.toFixed(1)}日分先行しています` : '理想ペースどおりに進んでいます' });
-  }
-  if (TODAY <= DNEND) {
-    const day = TS.filter(t => t.period === 'day' && activeDays(t, TODAY, TODAY) > 0);
-    const left = day.filter(t => getCount(t, TODAY) < 1);
-    if (left.length) {
-      const late = nowHour() >= 20;
-      out.push({ lv: late ? 'critical' : 'warning', icon: late ? '⛔' : '⚠️', lab: late ? '今日が終わる' : '今日のタスク', text: `今日の毎日タスクが残り${left.length}個${late ? '。今日のうちに終わらせよう' : ''}`, act: 'goto-day' });
-    }
-    const wd = parts(TODAY).wd; // 金・土・日
-    if (wd === 5 || wd === 6 || wd === 0) {
-      const ws = weekStartOf(TODAY), daysLeft = ws + 6 - TODAY + 1;
-      const un = TS.filter(t => t.period === 'week' && activeDays(t, ws, ws + 6) > 0 && getCount(t, ws) < t.target);
-      if (un.length) out.push({ lv: 'warning', icon: '⚠️', lab: '今週の残り', text: `今週あと${daysLeft}日：` + un.slice(0, 4).map(t => `${t.title}（あと${t.target - getCount(t, ws)}${t.unit}）`).join('、') + (un.length > 4 ? ` ほか${un.length - 4}件` : ''), act: 'goto-week' });
-    }
-    const p = parts(TODAY), me = monthEnd(p.m), dLeft = me - TODAY + 1;
-    if (dLeft <= 7) {
-      const ms = monthStart(p.m);
-      const un = TS.filter(t => t.period === 'month' && activeDays(t, ms, me) > 0 && getCount(t, ms) < t.target);
-      if (un.length) out.push({ lv: 'warning', icon: '⚠️', lab: '今月の残り', text: `今月あと${dLeft}日：` + un.slice(0, 4).map(t => `${t.title}（あと${t.target - getCount(t, ms)}${t.unit}）`).join('、') + (un.length > 4 ? ` ほか${un.length - 4}件` : ''), act: 'goto-month' });
-    }
-    if (dLeft <= 3) out.push({ lv: 'info', icon: '📝', lab: '月末の振り返り', text: `${p.m}月の振り返りをしよう`, act: 'goto-review' });
-    const prevM = p.m - 1;
-    if (prevM >= 1 && p.d <= 5 && !(S.reviews[`${YEAR}-${String(prevM).padStart(2, '0')}`] || {}).done)
-      out.push({ lv: 'warning', icon: '📝', lab: '振り返り未完了', text: `${prevM}月の振り返りがまだです`, act: 'goto-review-prev' });
-  }
-  const open = GS.filter(g => g.status === 'open');
-  const over = open.filter(g => dnFrom(g.deadline) < TODAY);
-  if (over.length) out.push({ lv: 'critical', icon: '⛔', lab: '期限切れのマイルストーン', text: over.slice(0, 3).map(g => g.title).join('、') + (over.length > 3 ? ` ほか${over.length - 3}件` : '') + '。達成か、再挑戦の期限を決めよう', act: 'tab', tab: 'bosses' });
-  const near = open.filter(g => { const l = dnFrom(g.deadline) - TODAY; return l >= 0 && l <= 14; });
-  if (near.length) out.push({ lv: 'warning', icon: '⚠️', lab: '期限が近いマイルストーン', text: near.slice(0, 3).map(g => `${g.title}（あと${dnFrom(g.deadline) - TODAY}日）`).join('、'), act: 'tab', tab: 'bosses' });
-  return out;
-}
 
 /* ホームの状況タイル：文章ではなく「数字＋短いラベル」で出す。詳しい中身は押した先の画面で見る */
-function statusTiles(gid = 'all') {
-  const TS = tasksIn(gid), GS = goalsIn(gid), out = [];
-  if (TODAY < DN0) return [{ lv: 'info', icon: '🧭', num: DN0 - TODAY, unit: '日', lab: '出発まで' }];
-  const o = rateOf(TS, CUR()), gap = paceGap(o);
-  if (gap < -0.5) out.push({ lv: 'critical', icon: '⛔', num: Math.round(-gap), unit: '日', lab: '理想より遅れ', act: 'tab', tab: 'records' });
-  else out.push({ lv: 'good', icon: '✅', num: gap > 0.5 ? '+' + Math.round(gap) : '±0', unit: '日', lab: gap > 0.5 ? '理想より先行' : 'ペースどおり', act: 'tab', tab: 'records' });
-  if (TODAY <= DNEND) {
-    const left = TS.filter(t => t.period === 'day' && activeDays(t, TODAY, TODAY) > 0 && getCount(t, TODAY) < 1).length;
-    if (left) { const late = nowHour() >= 20; out.push({ lv: late ? 'critical' : 'warning', icon: late ? '⛔' : '⚠️', num: left, unit: '件', lab: '今日の残り', act: 'goto-day' }); }
-    const ws = weekStartOf(TODAY), wd = parts(TODAY).wd;
-    const wl = TS.filter(t => t.period === 'week' && activeDays(t, ws, ws + 6) > 0 && getCount(t, ws) < t.target).length;
-    if (wl) out.push({ lv: wd === 5 || wd === 6 || wd === 0 ? 'warning' : 'info', icon: wd === 5 || wd === 6 || wd === 0 ? '⚠️' : '', num: wl, unit: '件', lab: `今週の残り・あと${ws + 6 - TODAY + 1}日`, act: 'goto-week' });
-    const p = parts(TODAY), ms = monthStart(p.m), me = monthEnd(p.m), dLeft = me - TODAY + 1;
-    const ml = TS.filter(t => t.period === 'month' && activeDays(t, ms, me) > 0 && getCount(t, ms) < t.target).length;
-    if (ml && dLeft <= 10) out.push({ lv: dLeft <= 7 ? 'warning' : 'info', icon: dLeft <= 7 ? '⚠️' : '', num: ml, unit: '件', lab: `今月の残り・あと${dLeft}日`, act: 'goto-month' });
-    const prevM = p.m - 1;
-    if (prevM >= 1 && p.d <= 5 && !(S.reviews[`${YEAR}-${String(prevM).padStart(2, '0')}`] || {}).done) out.push({ lv: 'warning', icon: '📝', num: `${prevM}月`, lab: '振り返りがまだ', act: 'goto-review-prev' });
-    else if (dLeft <= 3) out.push({ lv: 'info', icon: '📝', num: `${p.m}月`, lab: '振り返りの時期', act: 'goto-review' });
-  }
-  const open = GS.filter(g => g.status === 'open');
-  const over = open.filter(g => dnFrom(g.deadline) < TODAY).length;
-  if (over) out.push({ lv: 'critical', icon: '⛔', num: over, unit: '件', lab: 'マイルストーン期限切れ', act: 'tab', tab: 'bosses' });
-  const near = open.filter(g => { const l = dnFrom(g.deadline) - TODAY; return l >= 0 && l <= 14; });
-  if (near.length) { const soon = Math.min(...near.map(g => dnFrom(g.deadline) - TODAY)); out.push({ lv: 'warning', icon: '⚠️', num: near.length, unit: '件', lab: `マイルストーン期限まで${soon}日`, act: 'tab', tab: 'bosses' }); }
-  return out;
-}
 
 /* =========================================================
    描画
@@ -365,9 +305,10 @@ const deco = html => html.replace(EMOJI_RE, e => (EMOJI[e] ? icon(EMOJI[e]) : ''
 const plain = s => s.replace(EMOJI_RE, '').replace(/^\s*[・]?\s*/, '').trim();
 
 function render() {
-  TODAY = realToday();
+  TODAY = realToday(); _mx = {};
   if (UI.view === null) UI.view = CUR();
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === UI.tab));
+  updateBadge();
   if (!S || (!S.tasks.length && !S.goals.length && !S._started)) { $('#top').innerHTML = ''; $('#view').innerHTML = viewOnboarding(); return; }
   $('#top').innerHTML = deco(viewHeader());
   const v = { home: viewHome, tasks: viewTasks, bosses: viewBosses, records: viewRecords, settings: viewSettings }[UI.tab] || viewHome;
@@ -376,15 +317,21 @@ function render() {
   vw.className = '';
   if (UI.anim) { void vw.offsetWidth; vw.className = 'enter t-focus'; }
   UI.anim = false;
-  afterRender();
 }
-function afterRender() { bindCharts(); }
+/* 下のタブ「タスク」に、今日まだ終わっていない毎日タスクの数をバッジで出す */
+function updateBadge() {
+  const b = document.querySelector('#tabs [data-tab=tasks]'); if (!b) return;
+  let n = 0;
+  if (S && TODAY >= DN0 && TODAY <= DNEND) n = S.tasks.filter(t => t.period === 'day' && activeDays(t, TODAY, TODAY) > 0 && getCount(t, TODAY) < (t.target || 1)).length;
+  let el = b.querySelector('.badge'); if (!el) { el = document.createElement('span'); el.className = 'badge'; b.appendChild(el); }
+  el.textContent = n > 99 ? '99+' : n; el.hidden = !n;
+}
 
 function viewHeader() {
-  const gid = UI.genre, L = level(xpTotal(gid)), sk = streak(gid);
+  const gid = UI.genre, L = level(xpTotal(gid), gid), sk = streak(gid);
   return `<div class="hdr">
     <span class="lv">Lv.${L.lv}</span>
-    <div class="xp"><div class="bar"><i style="width:${pct(L.frac)}%;${gid !== 'all' ? `background:${GENRE_VAR[gid]}` : ''}"></i></div><small>${esc(genreLabel(gid))}・Lv.${L.lv + 1}まで ${pct(L.frac)}%</small></div>
+    <div class="xp"><div class="bar"><i style="width:${pct(L.frac)}%;${gid !== 'all' ? `background:${GENRE_VAR[gid]}` : ''}"></i></div><small>${esc(genreLabel(gid))}・${L.lv >= 100 ? 'MAX（全部こなした）' : `Lv.${L.lv + 1}まで ${pct(L.frac)}%`}</small></div>
     <span class="streak">🔥 <b>${sk}</b>日連続</span>
   </div>`;
 }
@@ -406,132 +353,269 @@ function viewOnboarding() {
 
 /* ---------- ホーム ---------- */
 /* ジャンル1つ分の成績カード：達成率・レベル・連続日数・マイルストーンの成否 */
-function genreCard(gid) {
-  const before = TODAY < DN0, r = rateOf(tasksIn(gid), CUR()), L = level(xpTotal(gid)), b = bossTally(gid), sk = streak(gid);
-  const g = genre(gid), behind = !before && r.ideal - r.progress > 0.002;
-  return `<div class="card gcard" style="--gc:${GENRE_VAR[gid]}" ${UI.genre === 'all' ? `data-act="genre" data-g="${gid}"` : ''}>
-    <div class="row"><b class="gname">${esc(g.num + ' ' + g.name)}</b><span class="spacer"></span><span class="glv">Lv.${L.lv}</span><span class="muted small">次まで${pct(L.frac)}%</span></div>
-    <div class="row" style="margin-top:8px"><span class="gbig">${before ? '0.0' : pct(r.progress, 1)}<small>%</small></span>
-      <span class="muted small">理想 ${before ? '0.0' : pct(r.ideal, 1)}%</span><span class="spacer"></span>
-      ${before ? '' : behind ? '<span class="pill crit">⛔ 遅れ</span>' : '<span class="pill good">✅ 順調</span>'}</div>
-    <div class="pbar" style="margin-top:6px"><i style="width:${before ? 0 : pct(Math.min(1, r.progress))}%"></i><span class="tick" style="left:${before ? 0 : pct(r.ideal)}%" title="理想ペース"></span></div>
-    <div class="gstats"><span>🏆 達成 <b>${b.defeated}</b></span><span>💢 期限切れ <b>${b.missed}</b></span><span>👹 挑戦中 <b>${b.open}</b></span><span>🔥 <b>${sk}</b>日</span></div>
-  </div>`;
-}
 function viewHome() {
   const gid = UI.genre, TS = tasksIn(gid);
   const o = rateOf(TS, CUR());
   const before = TODAY < DN0;
-  const st = statusTiles(gid);
   const q = S.quotes.length ? S.quotes[(TODAY % S.quotes.length + S.quotes.length) % S.quotes.length] : '';
-  const dayLeft = TS.filter(t => t.period === 'day' && TODAY >= DN0 && TODAY <= DNEND && activeDays(t, TODAY, TODAY) > 0);
-  // 締め切りが近い：週のタスクは残り3日以内、月以上のタスクは残り7日以内で、まだ目標回数に届いていないもの
-  const dueSoon = TODAY < DN0 || TODAY > DNEND ? [] : TS.filter(t => t.period !== 'day').map(t => ({ t, p: periodAt(t, TODAY) }))
+  const inYear = TODAY >= DN0 && TODAY <= DNEND;
+  // 今日やること：毎日のタスク（開始前は1月1日の分を予告として表示）
+  const dayRef = before ? DN0 : TODAY;
+  const full = x => getCount(x.t, x.p[0]) >= (x.t.target || 1);
+  const dRows = (before || inYear ? TS.filter(t => t.period === 'day' && activeDays(t, dayRef, dayRef) > 0) : [])
+    .map(t => ({ t, p: periodAt(t, dayRef) })).filter(x => x.p);
+  const todo = dRows.filter(x => !full(x)), done = dRows.filter(full);
+  // 週・月：ふだんは要約カードだけ。締め切りが近づいたら（週は残り3日、月は残り7日）リストに出す
+  const perRows = per => (inYear ? TS.filter(t => t.period === per) : []).map(t => ({ t, p: periodAt(t, TODAY) })).filter(x => x.p && isActiveIn(x.t, x.p));
+  const wRows = perRows('week'), mRows = perRows('month');
+  const dueSoon = !inYear ? [] : TS.filter(t => t.period !== 'day').map(t => ({ t, p: periodAt(t, TODAY) }))
     .filter(({ t, p }) => p && TODAY >= p[0] && p[1] >= TODAY && isActiveIn(t, p) && getCount(t, p[0]) < (t.target || 1) && p[1] - TODAY < (t.period === 'week' ? 3 : 7))
     .sort((a, b) => a.p[1] - b.p[1]);
-  const rateTab = id => (before ? '0' : pct(rateOf(tasksIn(id), CUR()).progress)) + '%';
-  const markers = (gid === 'all' ? S.genres.map(g => g.id) : [gid]).map(id => ({ id, f: before ? 0 : rateOf(tasksIn(id), CUR()).progress }));
+  const sk = streak(gid);
+  const allDone = !before && dRows.length && !todo.length;
+  const p = parts(dayRef);
+  const perCard = (key, label, rows, left) => {
+    const dn = rows.filter(full).length, n = rows.length, f = n ? dn / n : 0, near = key === 'week' ? left <= 3 : left <= 7;
+    const R = 19, C = 2 * Math.PI * R;
+    return `<button class="pcard ${near && dn < n ? 'near' : ''}" data-act="goto-${key}">
+      <svg class="ring" viewBox="0 0 48 48"><circle cx="24" cy="24" r="${R}" class="rb"/><circle cx="24" cy="24" r="${R}" class="rf" stroke-dasharray="${(f * C).toFixed(1)} ${C.toFixed(1)}" transform="rotate(-90 24 24)"/></svg>
+      <span class="pt"><b>${label}</b><em>${n ? `${dn}/${n} 完了` : 'タスクなし'}</em><small>${n - dn > 0 ? `残り${n - dn}件・あと${left}日` : n ? 'すべて完了' : ''}</small></span>
+    </button>`;
+  };
+  const ws = weekStartOf(TODAY), cm = parts(TODAY).m;
   return `
-  <div class="brand">
-    <div class="bt">JOURNEY 2027</div>
-    <div class="bs">2027年の理想に向かう1年の旅。毎日のタスクで道を進み、期限までに目標を達成する。</div>
+  <div class="hhead">
+    <div><div class="hk">JOURNEY 2027</div><div class="hd">${p.m}月${p.d}日 <span>${WD[p.wd]}曜日</span></div></div>
   </div>
-  <div class="motto" data-act="inspire-edit">
-    ${S.motto ? `<p>${esc(S.motto)}</p>` : '<p class="ph">格言を設定する</p>'}
-  </div>
-  ${q || S.roleModel ? `<div class="card quote" data-act="inspire-edit">${S.roleModel ? `<img src="${esc(S.roleModel)}" alt="ロールモデル">` : ''}<div><small>今日の座右の銘</small><p>${esc(q)}</p></div></div>` : ''}
-  ${genreTabs(rateTab)}
-  ${gid === 'all' ? `<div class="card">
-    <div class="hero">
-      <div><div class="muted small">総合のタスク達成率</div><div class="big">${before ? '0.0' : pct(o.progress, 1)}<small>%</small></div></div>
-      <div class="cmp">理想ペース <b>${before ? '0.0' : pct(o.ideal, 1)}%</b><br>年末に100%がゴール</div>
+  ${S.creed ? `<button class="creed" data-act="inspire-edit">${esc(S.creed).replace('。', '。<br>')}</button>` : ''}
+
+  <section class="thero ${allDone ? 'clear' : ''}">
+    <div class="bgword" aria-hidden="true">${esc(S.motto || 'JOURNEY')}</div>
+    <div class="eyebrow">${before ? 'START 1/1' : allDone ? 'ALL CLEAR' : 'TODAY'}</div>
+    <div class="tnum"><b>${done.length}</b><span>/${dRows.length}</span><em>${before ? '1月1日の毎日タスク' : '毎日のタスク 完了'}</em></div>
+    <div class="ticks" aria-hidden="true">${dRows.map(x => `<i class="${full(x) ? 'on' : ''}" style="--gc:${GENRE_VAR[x.t.genre]}"></i>`).join('')}</div>
+    <div class="tmeta">
+      <span>🔥 <b>${sk}</b>日連続</span>
+      ${todo.length && !before ? `<span>残り <b>${todo.length}</b>件</span>` : ''}
     </div>
-  </div>
-  <h2>ジャンル別 <span class="muted small">タップでそのジャンルだけ表示</span></h2>
-  ${S.genres.map(g => genreCard(g.id)).join('')}` : genreCard(gid)}
-  ${st.length ? `<div class="atiles">${st.map(a => `<button class="atile ${a.lv}" ${a.act ? `data-act="${a.act}" ${a.tab ? `data-tab="${a.tab}"` : ''}` : ''}><span class="ic">${a.icon}</span><span class="num">${esc(a.num)}<small>${esc(a.unit || '')}</small></span><span class="lab">${esc(a.lab)}</span></button>`).join('')}</div>` : ''}
-  <h2>旅マップ <span class="muted small">${esc(genreLabel(gid))}</span></h2>
-  <div class="card map">${journeyMap(markers, before ? 0 : o.ideal, goalsIn(gid))}</div>
-  ${dueSoon.length ? `<h2>締め切りが近い <span class="muted small">週・月などのタスクで、まだ終わっていないもの</span></h2>${dueSoon.map(x => taskRow(x.t, x.p)).join('')}` : ''}
-  ${dayLeft.length ? `<h2>今日の毎日タスク <span class="muted small">${fmtFull(TODAY)}</span></h2>${dayLeft.map(t => taskRow(t, periodAt(t, TODAY))).join('')}` : ''}`;
+    ${S.motto ? `<button class="tmotto" data-act="inspire-edit">${esc(S.motto)}</button>` : ''}
+  </section>
+
+  <div class="chips">${[['all', 'すべて', 'var(--ink-2)'], ...S.genres.map(g => [g.id, g.name, GENRE_VAR[g.id]])].map(([id, name, c]) => `<button class="chip${gid === id ? ' on' : ''}" style="--gc:${c}" data-act="genre" data-g="${id}"><i></i>${esc(name)}</button>`).join('')}</div>
+
+  ${todo.length ? `<div class="lhead ttl"><b><em>${before ? '1/1' : `${parts(CUR()).m}/${parts(CUR()).d}`}</em> TASK</b><span>${todo.length}件</span></div>${todo.map(x => taskRow(x.t, x.p)).join('')}` : ''}
+  ${allDone ? `<div class="cleared"><b>ALL CLEAR</b><span>今日の毎日タスクはすべて完了。この調子。</span></div>` : ''}
+  ${done.length ? `<details class="donebox" ${todo.length ? '' : 'open'}><summary>完了した毎日のタスク <b>${done.length}</b></summary>${done.map(x => taskRow(x.t, x.p)).join('')}</details>` : ''}
+  ${!dRows.length ? '<div class="empty">今日の毎日タスクはありません</div>' : ''}
+
+  ${inYear ? `<div class="lhead"><b>今週・今月</b><span>まとめてやるタスク。締め切りが近づくと下に並びます</span></div>
+  <div class="pcards">${perCard('week', '今週', wRows, ws + 6 - TODAY + 1)}${perCard('month', `${cm}月`, mRows, monthEnd(cm) - TODAY + 1)}</div>
+  ${dueSoon.length ? `<div class="lhead sub"><b>締め切りが近い</b><span>${dueSoon.length}件</span></div>${dueSoon.map(x => taskRow(x.t, x.p)).join('')}` : ''}` : ''}
+
+  <button class="golink" data-act="tab" data-tab="records">
+    <span><small>PROGRESS</small><b>積み上げを見る</b></span>
+    <span class="gv">${before ? '0.0' : pct(o.progress, 1)}<small>%</small></span>
+    <svg class="ico" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg>
+  </button>
+  ${q || S.roleModel ? `<div class="card quote" data-act="inspire-edit">${S.roleModel ? `<img src="${esc(S.roleModel)}" alt="ロールモデル">` : ''}<div><small>今日の座右の銘</small><p>${esc(q)}</p></div></div>` : ''}`;
 }
 
-/* 旅マップ：S字の道。自分の位置＝年間達成率、点線の円＝理想ペース、マイルストーン＝期限の位置 */
+/* 毎日タスクをすべて終えた瞬間に、全画面でお祝いする（Nike Run Club風） */
+function maybeCelebrate(d0) {
+  if (!(TODAY >= DN0 && TODAY <= DNEND) || d0 === null || d0 >= 1) return;
+  if (dailyDone(TODAY) !== 1) return;
+  const sk = streak('all');
+  const el = document.createElement('div');
+  el.className = 'celebrate';
+  el.innerHTML = `<div class="cb-in"><div class="cb-k">${esc(fmtFull(TODAY))}</div><div class="cb-big">ALL<br>CLEAR</div>
+    <div class="cb-s">${sk >= 2 ? `<b>${sk}</b>日連続` : '今日の毎日タスク完了'}</div><p>${esc(S.motto || '')}</p><button class="btn">閉じる</button></div>`;
+  document.body.appendChild(el);
+  const close = () => { el.classList.add('out'); setTimeout(() => el.remove(), 400); };
+  el.addEventListener('click', close); setTimeout(close, 4000);
+}
+
+/* ---------- 積み上げ（PROGRESS） ---------- */
+function bestStreak() {
+  let best = 0, c = 0;
+  for (let d = DN0; d <= Math.min(CUR(), DNEND); d++) { const r = dailyDone(d); if (r !== null && r >= 0.8) { c++; best = Math.max(best, c); } else c = 0; }
+  return best;
+}
+/* 実績バッジ：達成したマイルストーン・連続日数・レベル */
+function achievements() {
+  const best = TODAY < DN0 ? 0 : bestStreak(), L = level(xpTotal(), 'all').lv, won = S.goals.filter(g => g.status !== 'open').length;
+  const list = [
+    ...[3, 7, 14, 30, 60, 100].map(n => ({ k: `${n}`, u: 'DAYS', name: `${n}日連続`, on: best >= n })),
+    ...[1, 5, 10, 20].map(n => ({ k: `${n}`, u: 'GOALS', name: `マイルストーン${n}件達成`, on: won >= n })),
+    ...[10, 20, 30, 40, 50, 60, 70, 80, 90, 100].map(n => ({ k: `${n}`, u: 'LEVEL', name: `総合Lv.${n}`, on: L >= n })),
+  ];
+  return { list, got: list.filter(a => a.on).length, best };
+}
+function viewProgress() {
+  const gid = UI.genre, TS = tasksIn(gid), before = TODAY < DN0;
+  const o = rateOf(TS, CUR()), gap = paceGap(o), sk = streak(gid);
+  const wk = before ? [] : weekRates(TS), thisW = wk.length ? wk[wk.length - 1].r : 0;
+  const thisM = before ? 0 : (rangeRate(TS, monthStart(parts(CUR()).m), monthEnd(parts(CUR()).m)) || 0);
+  const N = 40, fillN = before ? 0 : Math.round(clamp(o.progress, 0, 1) * N), idealI = before ? -1 : Math.min(N - 1, Math.round(clamp(o.ideal, 0, 1) * N));
+  const markers = (gid === 'all' ? S.genres.map(g => g.id) : [gid]).map(id => ({ id, f: before ? 0 : rateOf(tasksIn(id), CUR()).progress }));
+  const A = achievements();
+  const sec = (no, en, jp, note) => `<div class="sechead"><span class="no">${no}</span><div><b>${en}</b><span>${jp}${note ? `・${note}` : ''}</span></div></div>`;
+  const ws = weekStartOf(CUR()), cm = parts(CUR()).m;
+  const wk8 = Array.from({ length: Math.max(0, 8 - wk.length) }, () => ({ r: 0, e: true })).concat(wk.slice(-8));
+  const moR = before ? [] : monthRates(TS), mo12 = Array.from({ length: 12 }, (_, i) => moR[i] || { r: 0, e: true });
+  // マイルストーンの成否：ジャンルごとに1件＝1マスで並べる
+  const gRows = (gid === 'all' ? S.genres : [genre(gid)]).map(g => {
+    const gs = goalsIn(g.id).slice().sort((a, b) => a.deadline.localeCompare(b.deadline));
+    const st = x => x.status !== 'open' ? 'd' : dnFrom(x.deadline) < TODAY ? 'o' : 'a';
+    return { g, gs, st, t: bossTally(g.id) };
+  });
+  const T = bossTally(gid);
+  return `
+  <div class="chips">${[['all', 'すべて', 'var(--ink-2)'], ...S.genres.map(g => [g.id, g.name, GENRE_VAR[g.id]])].map(([id, name, c]) => `<button class="chip${gid === id ? ' on' : ''}" style="--gc:${c}" data-act="genre" data-g="${id}"><i></i>${esc(name)}</button>`).join('')}</div>
+
+  <section class="psec">
+    ${sec('01', 'PACE', '達成率', esc(genreLabel(gid)))}
+    <div class="bento">
+      <div class="bx year glowt">
+        <div class="bl">年間の達成率</div>
+        <div class="bv"><b>${before ? '0.0' : pct(o.progress, 1)}</b><small>%</small><span class="bvr">理想 ${before ? '0.0' : pct(o.ideal, 1)}%${before ? '' : gap < -0.5 ? `<em class="bad">・${Math.round(-gap)}日遅れ</em>` : '<em class="ok">・順調</em>'}</span></div>
+        <div class="yticks">${Array.from({ length: N }, (_, i) => `<i class="${i < fillN ? 'on' : ''}${i === idealI ? ' ideal' : ''}"></i>`).join('')}</div>
+        <div class="bn">年末に100%がゴール。白い枠＝今日の時点の理想ペース</div>
+      </div>
+      <div class="bx half glowt"><div class="bl">今週の達成率</div><div class="bv"><b>${pct(thisW)}</b><small>%</small></div><div class="minib w">${wk8.map(w => `<i class="${w.now ? 'now' : ''}${w.e ? ' e' : ''}" style="--h:${Math.max(4, Math.round(w.r * 100))}%"></i>`).join('')}</div><div class="bn">直近8週・${before ? '1月4日の週から' : `${fmtMD(ws)}〜${fmtMD(ws + 6)}`}</div></div>
+      <div class="bx half glowt"><div class="bl">${cm}月の達成率</div><div class="bv"><b>${pct(thisM)}</b><small>%</small></div><div class="minib m">${mo12.map(x => `<i class="${x.now ? 'now' : ''}${x.e ? ' e' : ''}" style="--h:${Math.max(4, Math.round(x.r * 100))}%"></i>`).join('')}</div><div class="minix"><span>1</span><span>6</span><span>12月</span></div><div class="bn">${before ? '1月から' : `${cm}月1日〜今日`}</div></div>
+    </div>
+  </section>
+
+  <section class="psec">
+    ${sec('02', 'STREAK', '連続達成', '毎日タスクを8割以上できた日が続いた数')}
+    <div class="bento">
+      <div class="bx half glowt hotglow"><div class="bl">今の連続</div><div class="bv"><b>${sk}</b><small>日</small></div><div class="bn">🔥 途切れさせない</div></div>
+      <div class="bx half glowt"><div class="bl">最長記録</div><div class="bv"><b>${A.best}</b><small>日</small></div><div class="bn">2027年の自己ベスト</div></div>
+    </div>
+  </section>
+
+  <section class="psec">
+    ${sec('03', 'CIRCUIT', 'サーキット', '1年を1周。ジャンルごとの位置と、期限のマイルストーン')}
+    <div class="cmap">${journeyMap(markers, before ? 0 : o.ideal, goalsIn(gid), before ? 0 : o.progress)}</div>
+  </section>
+
+  <section class="psec">
+    ${sec('04', 'MILESTONES', 'マイルストーンの成否', '1マス＝1件')}
+    <div class="mres">
+      <div class="mtot"><div class="d"><b>${T.defeated}</b><span>ACHIEVED</span></div><div class="o"><b>${T.missed}</b><span>期限切れ</span></div><div class="a"><b>${T.open}</b><span>挑戦中</span></div></div>
+      ${gRows.map(r => `<div class="mrowg" style="--gc:${GENRE_VAR[r.g.id]}">
+        <div class="row"><i class="gdot"></i><b>${esc(r.g.name)}</b><span class="spacer"></span><span class="mnums"><em class="d">${r.t.defeated}</em>／<em class="o">${r.t.missed}</em>／<em>${r.t.open}</em></span></div>
+        <div class="mcells">${r.gs.map(x => `<i class="${r.st(x)}" title="${esc(x.title)}（期限 ${fmtMD(dnFrom(x.deadline))}）"></i>`).join('') || '<span class="muted small">マイルストーンなし</span>'}</div>
+      </div>`).join('')}
+      <div class="mleg"><span><i class="d"></i>ACHIEVED</span><span><i class="o"></i>期限切れ</span><span><i class="a"></i>挑戦中</span><span class="muted">左から期限の早い順</span></div>
+    </div>
+  </section>
+
+  <section class="psec ach">
+    ${sec('05', 'ACHIEVEMENTS', '実績バッジ', `${A.got}/${A.list.length} 獲得`)}
+    <div class="badges">${A.list.map(a => `<div class="badge8 ${a.on ? 'on' : ''}" title="${esc(a.name)}"><div class="b8"><b>${a.k}</b><small>${a.u}</small></div><span>${esc(a.name)}</span></div>`).join('')}</div>
+  </section>`;
+}
+
+/* 旅マップ：1年＝1周のサーキット（F1のコース図風）。START/FINISHは同じ線、4つのセクター＝四半期 */
+const CIRCUIT_D = 'M 70 236 L 238 236 C 292 236 306 204 286 180 L 250 138 C 236 121 248 100 270 100 L 296 100 C 318 100 322 70 302 60 L 156 38 C 122 33 104 56 120 76 L 166 118 C 182 134 168 152 148 147 L 72 128 C 42 121 26 142 30 172 L 34 204 C 37 226 48 236 70 236 Z';
 function roadPoints() {
-  const x0 = 70, x1 = 270, r = 60, ys = [470, 350, 230, 110];
   const pts = [];
-  const arc = (cx, cy, a0, a1) => { for (let i = 1; i <= 24; i++) { const a = a0 + (a1 - a0) * i / 24; pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]); } };
-  pts.push([x0, ys[0]]); pts.push([x1, ys[0]]);
-  arc(x1, ys[0] - r, Math.PI / 2, -Math.PI / 2);          // 右で折り返し（上へ）
-  pts.push([x0, ys[1]]);
-  arc(x0, ys[1] - r, Math.PI / 2, Math.PI * 1.5);         // 左で折り返し
-  pts.push([x1, ys[2]]);
-  arc(x1, ys[2] - r, Math.PI / 2, -Math.PI / 2);
-  pts.push([x0, ys[3]]);
+  try {
+    const NS = 'http://www.w3.org/2000/svg', sv = document.createElementNS(NS, 'svg'), p = document.createElementNS(NS, 'path');
+    sv.setAttribute('style', 'position:absolute;width:0;height:0;visibility:hidden'); p.setAttribute('d', CIRCUIT_D); sv.appendChild(p); document.documentElement.appendChild(sv);
+    const L = p.getTotalLength();
+    for (let i = 0; i <= 600; i++) { const q = p.getPointAtLength(L * i / 600); pts.push([q.x, q.y]); }
+    sv.remove();
+  } catch (e) { pts.push([70, 236], [238, 236]); }
   const cum = [0];
   for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
   return { pts, cum, L: cum[cum.length - 1] };
 }
-const ROAD = roadPoints();
+let _road = null;
 function pointAt(f) {
+  const ROAD = _road || (_road = roadPoints());
   const d = clamp(f, 0, 1) * ROAD.L, { pts, cum } = ROAD;
   let i = 1; while (i < cum.length - 1 && cum[i] < d) i++;
   const seg = cum[i] - cum[i - 1] || 1, k = (d - cum[i - 1]) / seg;
   return [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * k, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * k];
 }
+/* 道に対して外向きの単位ベクトル（コースの中心から離れる向き） */
+function normalAt(f) {
+  const [ax, ay] = pointAt(Math.max(0, f - .004)), [bx, by] = pointAt(Math.min(1, f + .004));
+  const len = Math.hypot(bx - ax, by - ay) || 1;
+  let nx = -(by - ay) / len, ny = (bx - ax) / len;
+  const [x, y] = pointAt(f);
+  if ((x - 170) * nx + (y - 140) * ny < 0) { nx = -nx; ny = -ny; }
+  return [nx, ny];
+}
 const fracOfDn = dn => clamp((dn - DN0 + 1) / YLEN, 0, 1);
-function journeyMap(markers, ideal, goals) {
-  const one = markers.length === 1, prog = one ? markers[0].f : Math.max(...markers.map(m => m.f));
-  const d = 'M' + ROAD.pts.map(p => p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' L');
+const SECTOR = ['#4d5bff', '#a24dff', '#ff3dbb', '#ffd02e'];
+function journeyMap(markers, ideal, goals, overall) {
+  const prog = overall !== undefined ? overall : Math.max(...markers.map(m => m.f));
+  const P = v => v.toFixed(1);
+  // セクター（四半期）ごとに色分け。通過した部分は明るく光らせる
+  const sectors = SECTOR.map((c, q) => {
+    const s = q * 250, e = (q + 1) * 250, reach = clamp(prog * 1000, s, e) - s;
+    return { dim: `<path class="trk-dim" d="${CIRCUIT_D}" pathLength="1000" stroke="${c}" stroke-dasharray="${e - s} 1000" stroke-dashoffset="${-s}"/>`,
+      on: reach > 0 ? `<path class="trk-on" d="${CIRCUIT_D}" pathLength="1000" stroke="${c}" stroke-dasharray="${P(reach)} 1000" stroke-dashoffset="${-s}"/>` : '' };
+  });
+  // 月の番号（コーナー番号風）
   const months = [];
   for (let m = 1; m <= 12; m++) {
-    const [x, y] = pointAt(fracOfDn(monthStart(m) - 1));
-    months.push(`<circle cx="${x}" cy="${y}" r="2.5" fill="#55585f"/><text class="mlabel" x="${x}" y="${y + 22}" text-anchor="middle">${m}月</text>`);
+    const f = fracOfDn(monthStart(m) - 1), [x, y] = pointAt(f), [nx, ny] = normalAt(f);
+    const lx = x + nx * 17, ly = y + ny * 17;
+    months.push(`<circle cx="${P(x)}" cy="${P(y)}" r="1.6" fill="#fff" opacity=".7"/><g class="corner" transform="translate(${P(lx)},${P(ly)})"><circle r="7"/><text y="2.8" text-anchor="middle">${m}</text></g>`);
   }
-  // マイルストーンを期限日ごとにまとめる
+  // マイルストーンを期限日ごとにまとめ、コースの内側に旗を立てる
   const groups = {};
   for (const g of goals) { (groups[g.deadline] = groups[g.deadline] || []).push(g); }
+  const nextDl = Object.keys(groups).sort().find(dl => dnFrom(dl) >= TODAY && groups[dl].some(g => g.status === 'open'));
+  let nextTag = '';
   const bosses = Object.keys(groups).sort().map(dl => {
-    const gs = groups[dl], dn = dnFrom(dl);
-    const [x, y] = pointAt(fracOfDn(dn));
+    const gs = groups[dl], dn = dnFrom(dl), f = fracOfDn(dn);
+    const [x, y] = pointAt(f), [nx, ny] = normalAt(f);
     const open = gs.filter(g => g.status === 'open');
     const cls = !open.length ? 'defeated' : (dn < TODAY ? 'overdue' : '');
-    return `<g class="boss ${cls}" data-act="boss-group" data-dl="${dl}" transform="translate(${x.toFixed(1)},${(y - 20).toFixed(1)})">
+    const bx = x - nx * 13, by = y - ny * 13;
+    if (dl === nextDl) { const lx = clamp(bx - nx * 26, 34, 306), ly = clamp(by - ny * 26, 12, 258); nextTag = `<line x1="${P(bx)}" y1="${P(by)}" x2="${P(lx)}" y2="${P(ly)}" class="nextline"/><g class="nexttag" transform="translate(${P(lx)},${P(ly)})"><rect x="-27" y="-9" width="54" height="18" rx="4"/><text y="3.5" text-anchor="middle">NEXT D-${dn - TODAY}</text></g>`; }
+    return `<g class="boss ${cls}${dl === nextDl ? ' next' : ''}" data-act="boss-group" data-dl="${dl}" transform="translate(${P(bx)},${P(by)})">
       <title>${esc(fmtMD(dn))}期限のマイルストーン ${gs.length}件（達成${gs.length - open.length}）</title>
-      <line class="stem" x1="0" y1="8" x2="0" y2="16"/>
-      <rect class="dia" x="-7" y="-7" width="14" height="14" rx="1.5" transform="rotate(45)"/>
-      ${!open.length ? '<path class="mk" d="M-3.5 0l2.5 2.5 4.5-5"/>' : dn < TODAY ? '<path class="mk" d="M-3 -3l6 6M3 -3l-6 6"/>' : ''}
-      ${open.length > 1 ? `<text class="badgeT" x="13" y="-6">${open.length}</text>` : ''}
-      <rect x="-16" y="-16" width="32" height="34" fill="transparent"/>
+      <rect class="dia" x="-4.5" y="-4.5" width="9" height="9" rx="1" transform="rotate(45)"/>
+      ${open.length > 1 ? `<text class="badgeT" x="8" y="-4">${open.length}</text>` : ''}
+      <rect x="-11" y="-11" width="22" height="22" fill="transparent"/>
     </g>`;
   }).join('');
+  // スタート／フィニッシュ（チェッカー）
+  const [sx, sy] = pointAt(0);
+  const checker = Array.from({ length: 8 }, (_, i) => `<rect x="${sx - 2 + (i % 2) * 2}" y="${sy - 8 + Math.floor(i / 2) * 4}" width="2" height="4" fill="${(i + Math.floor(i / 2)) % 2 ? '#fff' : '#000'}"/>`).join('');
+  // 理想ペース（ゴースト）と自分の位置
   const [gx, gy] = pointAt(ideal);
-  // 自分の位置：ジャンルごとに色分けした丸（番号入り）。重なりにくいよう少しずつ上下にずらす
+  const one = markers.length === 1;
   const me = markers.slice().sort((a, b) => a.f - b.f).map((m, i) => {
-    const g = genre(m.id), c = GENRE_HEX[m.id];
     let [x, y] = pointAt(m.f);
-    if (!one) { // 道に対して垂直方向に並べる（重なり防止）
-      const [ax, ay] = pointAt(Math.max(0, m.f - .004)), [bx, by] = pointAt(Math.min(1, m.f + .004));
-      const len = Math.hypot(bx - ax, by - ay) || 1, off = (i - 1) * 21;
-      x += -(by - ay) / len * off; y += (bx - ax) / len * off;
-    }
-    return `<g transform="translate(${x.toFixed(1)},${y.toFixed(1)})"><title>${esc(g.name)} ${pct(m.f, 1)}%</title>
-      <circle r="10" fill="${c}" stroke="var(--surface)" stroke-width="2"/><text y="4" text-anchor="middle" font-size="10" font-weight="800" fill="#fff">${esc(g.num)}</text></g>`;
+    if (!one) { const [nx, ny] = normalAt(m.f); const off = (i - 1) * 9; x += nx * off; y += ny * off; }
+    return `<g transform="translate(${P(x)},${P(y)})"><title>${esc(genre(m.id).name)} ${pct(m.f, 1)}%</title><circle r="5.5" fill="${GENRE_HEX[m.id]}" stroke="#000" stroke-width="2"/></g>`;
   }).join('');
-  const roadColor = one ? GENRE_HEX[markers[0].id] : 'var(--accent)';
-  return `<svg viewBox="0 0 340 520" role="img" aria-label="旅マップ：${markers.map(m => `${genre(m.id).name}${pct(m.f, 1)}%`).join('、')}、理想${pct(ideal, 1)}%">
-    <text x="${ROAD.pts[0][0] - 6}" y="${ROAD.pts[0][1] + 30}" class="mlabel" text-anchor="middle">START</text>
-    <path class="road-base" d="${d}"/>
-    <path class="road-edge" d="${d}"/>
-    <path class="road-done" d="${d}" pathLength="1000" stroke-dasharray="${(prog * 1000).toFixed(1)} 1000" style="stroke:${roadColor};opacity:${one ? 1 : .35}"/>
+  const [yx, yy] = pointAt(prog), [ynx, yny] = normalAt(prog);
+  const tx = clamp(yx + ynx * 40, 30, 310), ty = clamp(yy + yny * 40, 14, 262);
+  return `<svg viewBox="0 0 340 270" role="img" aria-label="サーキット：${markers.map(m => `${genre(m.id).name}${pct(m.f, 1)}%`).join('、')}、理想${pct(ideal, 1)}%">
+    <defs><filter id="glow" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="3" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>
+    <path class="trk-base" d="${CIRCUIT_D}"/>
+    ${sectors.map(x => x.dim).join('')}<g filter="url(#glow)">${sectors.map(x => x.on).join('')}</g>
+    ${checker}
     ${months.join('')}
-    <g transform="translate(${ROAD.pts[ROAD.pts.length - 1][0] - 44},${ROAD.pts[ROAD.pts.length - 1][1] - 12})" class="goalflag"><path d="M0 22V0M0 1h12l-2.5 4.5L12 10H0"/></g>
-    <text x="${ROAD.pts[ROAD.pts.length - 1][0] - 40}" y="${ROAD.pts[ROAD.pts.length - 1][1] + 24}" class="mlabel" text-anchor="middle">GOAL</text>
     ${bosses}
-    ${ideal > 0 ? `<circle class="ghost" cx="${gx}" cy="${gy}" r="11"/><text class="ghostT" x="${gx}" y="${gy + 24}" text-anchor="middle">理想</text>` : ''}
+    ${nextTag}
+    ${ideal > 0 ? `<circle class="ghost" cx="${P(gx)}" cy="${P(gy)}" r="8"/>` : ''}
     ${me}
+    <line x1="${P(yx)}" y1="${P(yy)}" x2="${P(tx)}" y2="${P(ty)}" class="youline"/>
+    <g transform="translate(${P(tx)},${P(ty)})" class="youtag"><rect x="-24" y="-9" width="48" height="18" rx="9"/><text y="3.5" text-anchor="middle">${pct(prog, 1)}%</text></g>
   </svg>
-  <div class="legend">${markers.map(m => `<span><i style="background:${GENRE_HEX[m.id]}"></i>${esc(genre(m.id).num + genre(m.id).name)} ${pct(m.f, 1)}%</span>`).join('')}<span><i style="border:2px dashed var(--ink);width:8px;height:8px"></i>理想ペース</span>${[['', 'マイルストーン（期限の位置）'], ['defeated', '達成済み'], ['overdue', '期限切れ']].map(([c, n]) => `<span><svg class="lgd boss ${c}" viewBox="-10 -10 20 20"><rect class="dia" x="-6" y="-6" width="12" height="12" rx="1.5" transform="rotate(45)"/>${c === 'defeated' ? '<path class="mk" d="M-3 0l2 2 4-4"/>' : c === 'overdue' ? '<path class="mk" d="M-2.5 -2.5l5 5M2.5 -2.5l-5 5"/>' : ''}</svg>${n}</span>`).join('')}</div>`;
+  <div class="cleg">
+    ${SECTOR.map((c, q) => `<span><i style="background:${c}"></i>Q${q + 1}</span>`).join('')}
+  </div>
+  <div class="cstats">${markers.map(m => { const g = genre(m.id), n = Math.round(clamp(m.f, 0, 1) * 20); return `<div class="cs" style="--gc:${GENRE_VAR[m.id]}"><div class="row"><b>${esc(g.name)}</b><span class="lv">Lv.${level(xpTotal(m.id), m.id).lv}</span><span class="spacer"></span><span class="v">${pct(m.f, 1)}<small>%</small></span></div><div class="seg20">${Array.from({ length: 20 }, (_, i) => `<i class="${i < n ? 'on' : ''}"></i>`).join('')}</div></div>`; }).join('')}</div>`;
 }
 
 /* ---------- タスク ---------- */
@@ -558,6 +642,8 @@ function viewTasks() {
   const doneN = rows.filter(isDone).length;
   return `
   ${pageHead('タスク', '毎日・毎週・毎月やること。やった分だけチェックすると、旅の道を進みます。前の日に戻ってつけることもできます。')}
+  <div class="phero"><div class="pn"><b>${doneN}</b><span>/${rows.length}</span></div><div class="pl"><small>${{ day: 'DAY', week: 'WEEK', month: 'MONTH', other: 'OTHER' }[UI.seg]}</small>${esc(lbl)}<br>完了</div>
+    <div class="ticks">${rows.map(r => `<i class="${isDone(r) ? 'on' : ''}" style="--gc:${GENRE_VAR[r.t.genre]}"></i>`).join('')}</div></div>
   ${genreTabs(leftOf)}
   <p class="small muted" style="margin:-4px 4px 10px">数字＝この期間の残りタスク</p>
   <div class="seg">${SEGS.map(([k, n]) => `<button class="${UI.seg === k ? 'on' : ''}" data-act="seg" data-seg="${k}">${n}</button>`).join('')}</div>
@@ -602,6 +688,8 @@ function viewBosses() {
     : S.genres.map(g => { const a = arr.filter(x => x.genre === g.id); return a.length ? genreHead(g, `${a.length}件`) + a.map(bossCard).join('') : ''; }).join('');
   return `
   ${pageHead('マイルストーン', '期限つきの目標。旅の道の、期限の位置に置かれています。力がついたら期限前でも達成できます。')}
+  <div class="mstat"><div class="ms a"><b>${active.length}</b><span>挑戦中</span></div><div class="ms o"><b>${over.length}</b><span>期限切れ</span></div><div class="ms d"><b>${done.length}</b><span>ACHIEVED</span></div>
+    ${active[0] ? `<div class="ms next"><small>NEXT DEADLINE</small><b>D-${dnFrom(active[0].deadline) - TODAY}</b><span>${esc(active[0].title)}</span></div>` : ''}</div>
   ${genreTabs(openOf)}
   <p class="muted small" style="margin:-4px 4px 12px">数字＝挑戦中のマイルストーン</p>
   ${over.length ? `<h2>💢 期限切れ（${over.length}）</h2>${list(over)}` : ''}
@@ -616,7 +704,7 @@ function bossCard(g) {
   const isOpen = g.status === 'open';
   const timeFrac = fracOfDn(dn);
   let pill;
-  if (!isOpen) pill = `<span class="pill ok">🏆 ${g.status === 'ended' ? '達成・終了' : '達成'} ${g.defeatedAt ? fmtMD(dnFrom(g.defeatedAt)) : ''}</span>`;
+  if (!isOpen) pill = `<span class="pill ok achieved">ACHIEVED${g.status === 'ended' ? '・終了' : ''} ${g.defeatedAt ? fmtMD(dnFrom(g.defeatedAt)) : ''}</span>`;
   else if (left < 0) pill = `<span class="pill crit">⛔ 期限切れ ${-left}日</span>`;
   else if (left <= 14) pill = `<span class="pill warn">⚠️ あと${left}日</span>`;
   else pill = `<span class="pill">あと${left}日</span>`;
@@ -630,7 +718,7 @@ function bossCard(g) {
       <div class="pbar" style="margin-top:4px"><i style="width:${pct(Math.min(1, r.progress))}%"></i><span class="tick" style="left:${pct(timeFrac)}%" title="期限の位置"></span></div></div>` : '<div class="small muted" style="margin-top:8px">関連タスクなし</div>'}
     ${(g.history || []).length ? `<div class="small muted" style="margin-top:6px">${g.history.map(h => esc(h.text)).join(' / ')}</div>` : ''}
     ${isOpen ? `<div class="btnrow" style="margin-top:12px">
-      <button class="btn pri" data-act="defeat" data-id="${g.id}">⚔️ 達成した！</button>
+      <button class="btn pri achv" data-act="defeat" data-id="${g.id}">ACHIEVED</button>
       ${left < 0 ? `<button class="btn" data-act="retry" data-id="${g.id}">再挑戦の期限を決める</button>` : ''}
     </div>` : ''}
   </div>`;
@@ -638,9 +726,9 @@ function bossCard(g) {
 
 /* ---------- 記録 ---------- */
 function viewRecords() {
-  const segs = [['chart', 'グラフ'], ['review', '振り返り']];
-  const body = UI.rec === 'review' ? viewReview() : viewCharts();
-  return `  ${pageHead('記録', '積み上げの成果を確かめる場所。年・月・週の達成率と、月末の振り返り。')}<div class="seg">${segs.map(([k, n]) => `<button class="${UI.rec === k ? 'on' : ''}" data-act="rec" data-rec="${k}">${n}</button>`).join('')}</div>${body}`;
+  const segs = [['overview', '積み上げ'], ['review', '振り返り']];
+  const body = UI.rec === 'review' ? viewReview() : viewProgress();
+  return `  ${pageHead('積み上げ', '今日までにやった分が、年末100%に向けて貯まっていく場所。月末の振り返りもここ。')}<div class="seg">${segs.map(([k, n]) => `<button class="${UI.rec === k ? 'on' : ''}" data-act="rec" data-rec="${k}">${n}</button>`).join('')}</div>${body}`;
 }
 function paceGap(r) {
   // 理想ペースとの差を「日数」で表す（＋なら先行、－なら遅れ）
@@ -655,96 +743,8 @@ function weekRates(TS) {
   }
   return out;
 }
-function viewCharts() {
-  const gid = UI.genre, TS = tasksIn(gid), before = TODAY < DN0;
-  const o = rateOf(TS, CUR()), L = level(xpTotal(gid)), gap = paceGap(o);
-  const wk = before ? [] : weekRates(TS), thisW = wk.length ? wk[wk.length - 1].r : 0;
-  const thisM = before ? 0 : (rangeRate(TS, monthStart(parts(CUR()).m), monthEnd(parts(CUR()).m)) || 0);
-  const rateTab = id => (before ? '0' : pct(rateOf(tasksIn(id), CUR()).progress)) + '%';
-  const color = gid === 'all' ? '#b4b4ba' : GENRE_VAR[gid];
-  const rows = gid === 'all' ? S.genres.map(g => g.id) : [gid];
-  return `
-  ${genreTabs(rateTab)}
-  <div class="tiles">
-    <div class="tile"><div class="k">年間の達成率</div><div class="v">${before ? '0.0' : pct(o.progress, 1)}<small>% / 理想 ${before ? '0.0' : pct(o.ideal, 1)}%</small></div></div>
-    <div class="tile"><div class="k">理想ペースとの差</div><div class="v" style="color:${before ? 'var(--ink)' : gap < -0.5 ? '#f07a7b' : '#3ccf55'}">${before ? '—' : gap < -0.5 ? `${(-gap).toFixed(1)}<small>日 遅れ ⛔</small>` : gap > 0.5 ? `${gap.toFixed(1)}<small>日 先行 ✅</small>` : '<small>ペースどおり ✅</small>'}</div></div>
-    <div class="tile"><div class="k">今月 / 今週の達成率</div><div class="v">${before ? '—' : pct(thisM)}<small>${before ? '' : '% / 今週 ' + pct(thisW) + '%'}</small></div></div>
-    <div class="tile"><div class="k">${esc(genreLabel(gid))}のレベル</div><div class="v">${L.lv}<small>次まで ${pct(L.frac)}%</small></div></div>
-  </div>
-  <div class="card">
-    <b>週ごとの達成率</b>
-    <p class="small muted" style="margin:2px 0 6px">1本＝1週間。その週にやるべきタスクを何%できたか。点線は目安の80%。</p>
-    ${before ? '<div class="empty">2027年1月から記録されます</div>' : weekChart(wk, color)}
-  </div>
-  <div class="card">
-    <b>月ごとの達成率</b>
-    <p class="small muted" style="margin:2px 0 6px">1本＝1か月。その月にやるべきタスクを何%できたか。</p>
-    ${before ? '<div class="empty">2027年1月から記録されます</div>' : monthChart(monthRates(TS), color)}
-  </div>
-  <div class="card">
-    <b>年末までの道のり</b>
-    <p class="small muted" style="margin:2px 0 10px">バー＝今の達成率（年末で100%）。白い線＝今日の時点で本来いるべき位置。</p>
-    ${rows.map(id => { const r = rateOf(tasksIn(id), CUR()), g = genre(id), gp = paceGap(r);
-      return `<div class="gbar" style="--gc:${GENRE_VAR[id]}"><div class="row"><span>${esc(g.num + ' ' + g.name)}</span><span class="spacer"></span><b>${before ? '0' : pct(r.progress, 1)}%</b><span class="small" style="color:${before ? 'var(--ink-2)' : gp < -0.5 ? '#f07a7b' : 'var(--ink-2)'}">${before ? '' : gp < -0.5 ? `⛔ ${(-gp).toFixed(1)}日遅れ` : '✅ 順調'}</span></div><div class="pbar"><i style="width:${before ? 0 : pct(Math.min(1, r.progress))}%"></i><span class="tick" style="left:${before ? 0 : pct(r.ideal)}%"></span></div></div>`; }).join('')}
-  </div>
-  <div class="card">
-    <b>マイルストーンの成否</b>
-    <table class="tbl" style="margin-top:6px"><tr><th>ジャンル</th><th style="text-align:right">🏆 達成</th><th style="text-align:right">💢 期限切れ</th><th style="text-align:right">👹 挑戦中</th></tr>
-    ${rows.map(id => { const b = bossTally(id); return `<tr><td>${esc(genre(id).num + ' ' + genre(id).name)}</td><td class="n">${b.defeated}</td><td class="n">${b.missed}</td><td class="n">${b.open}</td></tr>`; }).join('')}
-    ${gid === 'all' ? (() => { const b = bossTally('all'); return `<tr><td><b>合計</b></td><td class="n"><b>${b.defeated}</b></td><td class="n"><b>${b.missed}</b></td><td class="n"><b>${b.open}</b></td></tr>`; })() : ''}
-    </table>
-  </div>`;
-}
-/* 棒グラフ（0〜100%、1軸）。横軸は1年分で固定。items: [{r, now, tip}] */
+/* 推移グラフ（数値のマイルストーン）の描画サイズ */
 const CH = { W: 340, H: 200, l: 34, r: 10, t: 14, b: 24 };
-window._ch = {};
-function barChart(id, items, n, xticks, color, aria) {
-  const pw = CH.W - CH.l - CH.r, band = pw / n, bw = Math.max(2, Math.min(band - 2, 18));
-  const X = i => CH.l + i * band;
-  const Y = v => CH.t + (1 - v) * (CH.H - CH.t - CH.b);
-  const base = Y(0);
-  const grid = [0, .5, 1].map(v => `<line class="${v === 0 ? 'axis' : 'grid'}" x1="${CH.l}" x2="${CH.W - CH.r}" y1="${Y(v)}" y2="${Y(v)}"/><text class="tickT" x="${CH.l - 6}" y="${Y(v) + 3}" text-anchor="end">${v * 100}%</text>`).join('');
-  const xt = xticks.map(([i, t]) => `<text class="tickT" x="${X(i) + band / 2}" y="${CH.H - 7}" text-anchor="middle">${t}</text>`).join('');
-  const bars = items.map((w, i) => {
-    const h = Math.max(0, base - Y(w.r));
-    return h > 0 ? `<rect x="${(X(i) + (band - bw) / 2).toFixed(1)}" y="${Y(w.r).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="${Math.min(2, bw / 2)}" fill="${color}" opacity="${w.now ? .55 : 1}"/>` : '';
-  }).join('');
-  const li = items.length - 1, last = items[li];
-  window._ch[id] = { items, X, Y, band };
-  return `<div class="chart" data-ch="${id}"><svg viewBox="0 0 ${CH.W} ${CH.H}" role="img" aria-label="${esc(aria)}">
-    ${grid}${xt}
-    <line x1="${CH.l}" x2="${CH.W - CH.r}" y1="${Y(.8)}" y2="${Y(.8)}" class="ideal"/><text class="lab2" x="${CH.W - CH.r}" y="${Y(.8) - 4}" text-anchor="end">目安 80%</text>
-    ${bars}
-    ${last ? `<text class="lab" x="${X(li) + band / 2 + bw / 2 + 3}" y="${Y(last.r) + 4}" text-anchor="start">${pct(last.r)}%</text>` : ''}
-    <rect class="xh" y="${CH.t}" height="${CH.H - CH.t - CH.b}" width="${band}" fill="var(--ink)" opacity=".08" style="display:none"/>
-    <rect class="hit" x="${CH.l}" y="0" width="${pw}" height="${CH.H}" fill="transparent"/>
-  </svg><div class="tip" style="display:none"></div></div>`;
-}
-function bindCharts() {
-  document.querySelectorAll('.chart[data-ch]').forEach(box => {
-    const D = window._ch[box.dataset.ch]; if (!D) return;
-    const svg = box.querySelector('svg'), hit = box.querySelector('.hit'), xh = box.querySelector('.xh'), tip = box.querySelector('.tip');
-    const move = ev => {
-      const e = ev.touches ? ev.touches[0] : ev, pt = svg.createSVGPoint();
-      pt.x = e.clientX; pt.y = e.clientY;
-      const p = pt.matrixTransform(svg.getScreenCTM().inverse());
-      const i = clamp(Math.floor((p.x - CH.l) / D.band), 0, D.items.length - 1), w = D.items[i];
-      if (!w) return;
-      xh.style.display = ''; xh.setAttribute('x', D.X(i));
-      const sc = svg.getBoundingClientRect().width / CH.W;
-      tip.style.display = ''; tip.style.left = ((D.X(i) + D.band / 2) * sc) + 'px'; tip.style.top = (D.Y(Math.max(w.r, .3)) * sc - 8) + 'px';
-      tip.innerHTML = `${w.tip}<br>達成率 <b>${pct(w.r)}%</b>`;
-    };
-    const out = () => { xh.style.display = 'none'; tip.style.display = 'none'; };
-    hit.addEventListener('pointermove', move); hit.addEventListener('pointerdown', move); hit.addEventListener('pointerleave', out);
-    hit.addEventListener('touchmove', move, { passive: true });
-  });
-}
-function weekChart(wk, color) {
-  const w0 = weekStartOf(DN0);
-  const items = wk.map(w => ({ r: w.r, now: w.now, tip: `${fmtMD(Math.max(w.ws, DN0))}〜${fmtMD(Math.min(w.ws + 6, DNEND))}${w.now ? '（今週・途中）' : ''}` }));
-  return barChart('wk', items, 53, [1, 4, 7, 10].map(m => [Math.floor((monthStart(m) - w0) / 7), `${m}月`]), color, '週ごとの達成率');
-}
 function monthRates(TS) {
   const cur = CUR(), out = [];
   for (let m = 1; m <= parts(cur).m; m++) {
@@ -752,10 +752,6 @@ function monthRates(TS) {
     out.push({ m, r: r === null ? 0 : r, now: m === parts(cur).m });
   }
   return out;
-}
-function monthChart(mo, color) {
-  const items = mo.map(x => ({ r: x.r, now: x.now, tip: `${x.m}月${x.now ? '（今月・途中）' : ''}` }));
-  return barChart('mo', items, 12, [0, 2, 4, 6, 8, 10].map(i => [i, `${i + 1}月`]), color, '月ごとの達成率');
 }
 
 /* ---------- 数値で測るマイルストーン（ベンチの重さ・フォロワー数・読んだ冊数など） ---------- */
@@ -829,7 +825,7 @@ function viewReview() {
   return `
   <div class="dnav"><button class="btn sm" data-act="rmonth" data-d="-1" ${m <= 1 ? 'disabled' : ''}><svg class="ico" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button><div class="lbl">${m}月の振り返り<small>${rv.done ? '✓ 完了' : '未完了'}</small></div><button class="btn sm" data-act="rmonth" data-d="1" ${m >= 12 ? 'disabled' : ''}><svg class="ico" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button></div>
   ${notStarted ? '<div class="empty">この月はまだ始まっていません</div>' : `
-  <p class="small muted" style="margin:0 4px 10px">月末に、この月を自分の言葉で振り返る場所です。達成率の数字は「グラフ」にまとめています。</p>
+  <p class="small muted" style="margin:0 4px 10px">月末に、この月を自分の言葉で振り返る場所です。達成率の数字は「積み上げ」にまとめています。</p>
   <div class="card"><b>崩れたタスク（達成率50%未満）</b>
     ${weak.length ? `<table class="tbl" style="margin-top:6px">${weak.slice(0, 10).map(x => `<tr><td>${esc(x.t.title)}</td><td class="n">${pct(x.st.ach / x.st.exp)}%</td></tr>`).join('')}</table>${weak.length > 10 ? `<p class="small muted">ほか${weak.length - 10}件</p>` : ''}` : '<p class="small muted">なし。いい月です</p>'}</div>
   <div class="card"><b>この月に達成したマイルストーン</b><p class="small" style="margin:6px 0 0">${defeated.length ? defeated.map(g => '🏆 ' + esc(g.title)).join('<br>') : '<span class="muted">なし</span>'}</p></div>
@@ -968,10 +964,9 @@ const ACT = {
     render();
   },
   'dnav-today'(el, e) { e.preventDefault(); UI.view = CUR(); render(); },
-  toggle(el) { const t = taskById(el.dataset.id), k = Number(el.dataset.k); const c = getCount(t, k); const lv0 = level(xpTotal(t.genre)).lv; setCount(t, k, c >= 1 ? 0 : 1); save(); if (c < 1) lvToast(lv0, '✓ 達成', t.genre); render(); },
-  inc(el) { const t = taskById(el.dataset.id), k = Number(el.dataset.k); const c = getCount(t, k); const lv0 = level(xpTotal(t.genre)).lv; setCount(t, k, c + 1); save(); if (c < t.target) lvToast(lv0, '✓ 達成', t.genre); render(); },
+  toggle(el) { const t = taskById(el.dataset.id), k = Number(el.dataset.k); const c = getCount(t, k); const lv0 = level(xpTotal(t.genre), t.genre).lv, d0 = dailyDone(TODAY); setCount(t, k, c >= 1 ? 0 : 1); save(); if (c < 1) lvToast(lv0, '✓ 達成', t.genre); render(); maybeCelebrate(d0); },
+  inc(el) { const t = taskById(el.dataset.id), k = Number(el.dataset.k); const c = getCount(t, k); const lv0 = level(xpTotal(t.genre), t.genre).lv, d0 = dailyDone(TODAY); setCount(t, k, c + 1); save(); if (c < t.target) lvToast(lv0, '✓ 達成', t.genre); render(); maybeCelebrate(d0); },
   dec(el) { const t = taskById(el.dataset.id), k = Number(el.dataset.k); setCount(t, k, getCount(t, k) - 1); save(); render(); },
-  'goto-day'() { UI.tab = 'tasks'; UI.seg = 'day'; UI.view = CUR(); render(); },
   'goto-week'() { UI.tab = 'tasks'; UI.seg = 'week'; UI.view = CUR(); render(); },
   'goto-month'() { UI.tab = 'tasks'; UI.seg = 'month'; UI.view = CUR(); render(); },
   'goto-review'() { UI.tab = 'records'; UI.rec = 'review'; UI.month = parts(CUR()).m; render(); },
@@ -1010,7 +1005,7 @@ const ACT = {
   'defeat-up'(el) { defeatUpForm(goalById(el.dataset.id), $('#dfDate').value || strOf(CUR())); },
   'defeat-end'(el) { defeatEndForm(goalById(el.dataset.id), $('#dfDate').value || strOf(CUR())); },
   'defeat-up-save'(el) {
-    const g = goalById(el.dataset.id), f = readForm('#uf'), date = el.dataset.date, lv0 = level(xpTotal(g.genre)).lv;
+    const g = goalById(el.dataset.id), f = readForm('#uf'), date = el.dataset.date, lv0 = level(xpTotal(g.genre), g.genre).lv;
     if (!f.title) return toast('次の目標を入れてください');
     const ng = { id: uid('g'), title: f.title, genre: g.genre, sub: g.sub, deadline: f.deadline || strOf(DNEND), status: 'open', history: [{ at: date, text: `「${g.title}」からレベルアップ` }] };
     S.goals.push(ng);
@@ -1020,7 +1015,7 @@ const ACT = {
     save(); closeModal(); render(); lvToast(lv0, '🏆 達成！', g.genre);
   },
   'defeat-end-save'(el) {
-    const g = goalById(el.dataset.id), f = readForm('#ef'), date = el.dataset.date, lv0 = level(xpTotal(g.genre)).lv;
+    const g = goalById(el.dataset.id), f = readForm('#ef'), date = el.dataset.date, lv0 = level(xpTotal(g.genre), g.genre).lv;
     (f.end || []).forEach(id => endTask(taskById(id), date));
     markDefeated(g, date, 'end');
     save(); closeModal(); render(); lvToast(lv0, '🏆 達成！', g.genre);
@@ -1054,7 +1049,7 @@ const ACT = {
   'reward-add'() { const title = $('#rwTitle').value.trim(); if (!title) return toast('ご褒美の内容を入れてください'); S.rewards.push({ id: uid('r'), type: $('#rwType').value, threshold: clamp(Number($('#rwTh').value) || 80, 1, 100), title }); save(); render(); },
   'reward-del'(el) { S.rewards = S.rewards.filter(r => r.id !== el.dataset.id); save(); render(); },
   'inspire-edit'() { openModal(inspireSheet()); },
-  'inspire-save'() { S.motto = $('#motto').value.trim(); S.quotes = $('#quotes').value.split('\n').map(s => s.trim()).filter(Boolean); save(); closeModal(); render(); toast('保存しました'); },
+  'inspire-save'() { S.motto = $('#motto').value.trim(); S.creed = $('#creed').value.trim(); S.quotes = $('#quotes').value.split('\n').map(s => s.trim()).filter(Boolean); save(); closeModal(); render(); toast('保存しました'); },
   image() { $('#fileImage').click(); },
   'image-del'() { S.roleModel = null; save(); render(); reopenInspire(); },
   export() {
@@ -1069,12 +1064,13 @@ const ACT = {
 // 画像を変えたあと、入力途中の格言・座右の銘を残したまま編集シートを開き直す
 function reopenInspire() {
   const mo = $('#motto'), qu = $('#quotes'); if (!mo || $('#modal').hidden) return;
-  const a = mo.value, b = qu.value; openModal(inspireSheet()); $('#motto').value = a; $('#quotes').value = b;
+  const a = mo.value, b = qu.value, c = $('#creed').value; openModal(inspireSheet()); $('#motto').value = a; $('#quotes').value = b; $('#creed').value = c;
 }
 function inspireSheet() {
   return `<h3>格言・座右の銘・ロールモデル</h3>
   <div class="form">
     <label>格言（ホームの一番上に大きく表示）</label><input type="text" id="motto" value="${esc(S.motto || '')}" placeholder="例）Prends tout.">
+    <label>信条（ホームの日付の下に表示）</label><textarea id="creed" style="min-height:60px">${esc(S.creed || '')}</textarea>
     <label>座右の銘（1行に1つ。ホームに日替わりで表示）</label><textarea id="quotes" style="min-height:140px">${esc(S.quotes.join('\n'))}</textarea>
     <label>ロールモデルの画像</label>
     <div class="row">${S.roleModel ? `<img src="${esc(S.roleModel)}" style="width:64px;height:64px;border-radius:8px;object-fit:cover">` : '<span class="muted small">画像なし</span>'}<span class="spacer"></span>
@@ -1134,9 +1130,9 @@ function runSplash() {
   const sp = document.getElementById('splash'); if (!sp) return;
   const mt = document.getElementById('spMotto'); if (mt && S && S.motto) mt.textContent = S.motto;
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const hide = () => { if (sp.classList.contains('out')) return; sp.classList.add('out'); setTimeout(() => sp.remove(), 700); };
+  const hide = () => { if (sp.classList.contains('out')) return; sp.classList.add('out'); setTimeout(() => sp.remove(), 900); };
   sp.addEventListener('click', hide);
-  setTimeout(hide, reduce ? 900 : 2600);
+  setTimeout(hide, reduce ? 900 : 3300);
 }
 (async function init() {
   const local = loadLocal();
