@@ -69,9 +69,48 @@ function blankState() {
     quotes: [], reviews: {}, defeats: [], roleModel: null,
   };
 }
+/* 目的一覧：全体の目的・理想 → ジャンルごとの理想 → 部門ごとの理想（マイルストーンやタスクはこれに向かう手段） */
+function normPurpose(p) {
+  p = p || {};
+  const g = p.genres || {};
+  const out = { why: p.why || '', ideal: p.ideal || '', genres: {} };
+  for (const id of ['work', 'looks', 'hobby']) {
+    const x = g[id] || {};
+    out.genres[id] = { ideal: x.ideal || '', subs: (x.subs || []).filter(s => s && s.name).map(s => ({ name: s.name, ideals: (s.ideals || []).filter(Boolean) })) };
+  }
+  return out;
+}
+const hasPurpose = p => !!(p && (p.why || p.ideal || Object.values(p.genres || {}).some(g => g.ideal || g.subs.length)));
+function purposeView() {
+  const P = S.purpose;
+  if (!hasPurpose(P)) return `<div class="pur empty"><p class="muted small">まだ目的が書かれていません。一番奥にある「なぜやるか」を書いておくと、タスクやマイルストーンがそのための手段だと意識できます。</p></div>`;
+  const nl = t => esc(t).replace(/\n/g, '<br>');
+  return `<div class="pur">
+    ${P.why ? `<div class="pk">PURPOSE<span>目的</span></div><p class="pwhy">${nl(P.why)}</p>` : ''}
+    ${P.ideal ? `<div class="pk">IDEAL<span>理想</span></div><p class="pideal">${nl(P.ideal)}</p>` : ''}
+    ${S.genres.map(g => { const x = P.genres[g.id]; if (!x || (!x.ideal && !x.subs.length)) return ''; return `<div class="pg" style="--gc:${GENRE_VAR[g.id]}">
+      <div class="pgh"><i></i><b>${esc(g.num)} ${esc(g.name)}</b></div>
+      ${x.ideal ? `<p class="pgi">${nl(x.ideal)}</p>` : ''}
+      ${x.subs.map(sb => `<div class="psub"><b>${esc(sb.name)}</b>${sb.ideals.map(t => `<span>${esc(t)}</span>`).join('')}</div>`).join('')}
+    </div>`; }).join('')}
+  </div>`;
+}
+function purposeSheet() {
+  const P = S.purpose;
+  const subsTxt = x => x.subs.flatMap(sb => sb.ideals.length ? sb.ideals.map(t => `${sb.name}：${t}`) : [`${sb.name}：`]).join('\n');
+  return `<h3>目的一覧を編集</h3>
+  <div class="form" id="pf">
+    <label>全体の目的（なぜやるか）</label><textarea name="why" style="min-height:70px">${esc(P.why)}</textarea>
+    <label>全体の理想（どうなりたいか）</label><textarea name="ideal" style="min-height:50px">${esc(P.ideal)}</textarea>
+    ${S.genres.map(g => `<div class="pfg" style="--gc:${GENRE_VAR[g.id]}"><label>${esc(g.num)} ${esc(g.name)}の理想</label><input type="text" name="g_${g.id}" value="${esc(P.genres[g.id].ideal)}">
+      <label>部門ごとの理想（1行に1つ。「部門名：理想」の形。同じ部門を何行書いてもよい）</label><textarea name="s_${g.id}" style="min-height:90px" placeholder="例）IT・AI：ITとAIを武器に、3年以内にGMになる">${esc(subsTxt(P.genres[g.id]))}</textarea></div>`).join('')}
+  </div>
+  <div class="acts"><button class="btn" data-act="inspire-edit">戻る</button><button class="btn pri" data-act="purpose-save">保存</button></div>`;
+}
 function normalize(d) {
   const b = blankState();
   const s = Object.assign(b, d || {});
+  s.purpose = normPurpose(s.purpose);
   s.tasks.forEach(t => { t.goals = t.goals || []; t.target = Number(t.target) || 1; t.unit = t.unit || '回'; t.status = t.status || 'active'; });
   s.goals.forEach(g => { g.status = g.status || 'open'; g.history = g.history || []; });
   // v2：数値は独立した項目ではなく、マイルストーンにぶら下げる
@@ -1049,6 +1088,19 @@ const ACT = {
   'reward-add'() { const title = $('#rwTitle').value.trim(); if (!title) return toast('ご褒美の内容を入れてください'); S.rewards.push({ id: uid('r'), type: $('#rwType').value, threshold: clamp(Number($('#rwTh').value) || 80, 1, 100), title }); save(); render(); },
   'reward-del'(el) { S.rewards = S.rewards.filter(r => r.id !== el.dataset.id); save(); render(); },
   'inspire-edit'() { openModal(inspireSheet()); },
+  'purpose-edit'() { openModal(purposeSheet()); },
+  'purpose-save'() {
+    const f = readForm('#pf'), genres = {};
+    for (const g of S.genres) {
+      const subs = [];
+      for (const line of (f['s_' + g.id] || '').split('\n').map(x => x.trim()).filter(Boolean)) {
+        const m = line.match(/^([^：:]+)[：:]\s*(.*)$/); const name = (m ? m[1] : line).trim(), t = m ? m[2].trim() : '';
+        let sb = subs.find(x => x.name === name); if (!sb) subs.push(sb = { name, ideals: [] }); if (t) sb.ideals.push(t);
+      }
+      genres[g.id] = { ideal: (f['g_' + g.id] || '').trim(), subs };
+    }
+    S.purpose = normPurpose({ why: (f.why || '').trim(), ideal: (f.ideal || '').trim(), genres }); save(); openModal(inspireSheet()); toast('目的一覧を保存しました');
+  },
   'inspire-save'() { S.motto = $('#motto').value.trim(); S.creed = $('#creed').value.trim(); S.quotes = $('#quotes').value.split('\n').map(s => s.trim()).filter(Boolean); save(); closeModal(); render(); toast('保存しました'); },
   image() { $('#fileImage').click(); },
   'image-del'() { S.roleModel = null; save(); render(); reopenInspire(); },
@@ -1067,7 +1119,10 @@ function reopenInspire() {
   const a = mo.value, b = qu.value, c = $('#creed').value; openModal(inspireSheet()); $('#motto').value = a; $('#quotes').value = b; $('#creed').value = c;
 }
 function inspireSheet() {
-  return `<h3>格言・座右の銘・ロールモデル</h3>
+  return `<h3>目的・格言・座右の銘</h3>
+  <div class="lhead pl"><b>目的一覧</b><span class="spacer"></span><button class="btn sm" data-act="purpose-edit">編集</button></div>
+  ${purposeView()}
+  <div class="lhead pl" style="margin-top:22px"><b>格言・信条・座右の銘</b></div>
   <div class="form">
     <label>格言（ホームの一番上に大きく表示）</label><input type="text" id="motto" value="${esc(S.motto || '')}" placeholder="例）Prends tout.">
     <label>信条（ホームの日付の下に表示）</label><textarea id="creed" style="min-height:60px">${esc(S.creed || '')}</textarea>
@@ -1104,6 +1159,8 @@ $('#fileImport').addEventListener('change', async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   try {
     const d = JSON.parse(await f.text());
+    // 目的だけのファイルなら、今のデータはそのままで目的一覧だけ差し替える
+    if (d.purpose && !Array.isArray(d.tasks) && S) { S.purpose = normPurpose(d.purpose); save(); render(); toast('目的一覧を読み込みました'); return; }
     if (!Array.isArray(d.tasks) || !Array.isArray(d.goals)) throw new Error('形式が違います');
     if (S && (S.tasks.length || S.goals.length) && !confirm('今のデータを、読み込んだデータで置き換えます。よろしいですか？')) return;
     S = normalize(d); _pc.clear(); save(); UI.tab = 'home'; render(); toast('読み込みました');
