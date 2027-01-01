@@ -1162,6 +1162,17 @@ $('#fileImport').addEventListener('change', async e => {
     // 目的だけのファイルなら、今のデータはそのままで目的一覧だけ差し替える
     if (d.purpose && !Array.isArray(d.tasks) && S) { S.purpose = normPurpose(d.purpose); save(); render(); toast('目的一覧を読み込みました'); return; }
     if (!Array.isArray(d.tasks) || !Array.isArray(d.goals)) throw new Error('形式が違います');
+    // 今のデータに記録があれば、記録（チェック・達成・振り返り・数値）は残し、目標・タスク・目的などだけを入れ替える
+    const hasRecords = S && (Object.keys(S.log || {}).length || (S.defeats || []).length || Object.keys(S.reviews || {}).length || (S.metricLog || []).length);
+    if (hasRecords) {
+      const n = normalize(d), old = S;
+      for (const [tid, m] of Object.entries(old.log || {})) n.log[tid] = Object.assign({}, n.log[tid], m);
+      n.reviews = Object.assign({}, n.reviews, old.reviews);
+      const seen = new Set((n.metricLog || []).map(x => JSON.stringify(x))); n.metricLog = (n.metricLog || []).concat((old.metricLog || []).filter(x => !seen.has(JSON.stringify(x))));
+      const dg = new Set((n.defeats || []).map(x => x.goal + '|' + (x.date || ''))); n.defeats = (n.defeats || []).concat((old.defeats || []).filter(x => !dg.has(x.goal + '|' + (x.date || ''))));
+      for (const g of n.goals) { const og = old.goals.find(x => x.id === g.id); if (og && og.status !== 'open') { g.status = og.status; g.history = og.history || g.history; } }
+      S = n; _pc.clear(); save(); UI.tab = 'home'; render(); toast('読み込みました（これまでの記録はそのまま）'); return;
+    }
     if (S && (S.tasks.length || S.goals.length) && !confirm('今のデータを、読み込んだデータで置き換えます。よろしいですか？')) return;
     S = normalize(d); _pc.clear(); save(); UI.tab = 'home'; render(); toast('読み込みました');
   } catch (err) { alert('読み込めませんでした：' + err.message); }
